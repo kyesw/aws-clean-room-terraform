@@ -1,0 +1,3 @@
+# The only dependency. Reading PARQUET results would additionally need pyarrow;
+# the deployed example uses CSV, so this file stays at one line.
+boto3>=1.34.0

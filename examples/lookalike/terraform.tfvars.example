@@ -1,0 +1,96 @@
+###############################################################################
+# AWS Clean Rooms ML — LOOKALIKE MODELLING
+#
+# Copy to terraform.tfvars, fill in section 1, and apply:
+#
+#   terraform init
+#   terraform apply
+#   terraform output -raw lookalike_next_steps
+#
+# READ THIS FIRST — three things decide whether lookalike is usable at all:
+#
+#   1. Your training data needs at least 1,000,000 records over at least 100,000
+#      unique users with 2+ interactions each. This is enforced. An ordinary test
+#      table will not do.
+#   2. The TIMESTAMP column must be Unix epoch SECONDS typed bigint/int/timestamp,
+#      and the Glue table must report that type THROUGH ITS SERDE — OpenCSVSerde
+#      reports everything as string and training fails. Use
+#      data_format = "csv_typed" in modules/glue-data-source.
+#   3. If Lake Formation manages the `default` Glue database in your account,
+#      training fails after ~5 minutes with an error naming the wrong resource.
+#      Check with: aws glue get-database --name default
+#
+# WHY THIS IS ITS OWN ROOT
+#
+# A lookalike model does not share the collaboration's lifecycle. It trains only
+# on YOUR data, it is invisible to the partner until you associate it, one model
+# can serve several collaborations, and it is retrained on its own cadence. Notice
+# that nothing below is a collaboration_id — membership_id appears once, and only
+# to fill in a CLI command.
+#
+# Layout:
+#   1. Required            profile, region, and the population to train on
+#   2. Optional            collaboration wiring, custom role
+###############################################################################
+
+
+###############################################################################
+# 1. REQUIRED
+###############################################################################
+
+profile     = "<your-profile>"
+region      = "us-east-1"
+name_prefix = "cr-split"
+
+# --- The population to train on -----------------------------------------------
+#
+# Your own Glue table. There is no way to name another account's:
+# CreateAudienceModel resolves the training dataset inside the caller's account,
+# which is what makes "trains only on my data" structural rather than a promise.
+#
+# If the Glue catalog entries do not exist yet, modules/glue-data-source builds
+# them. Use its csv_typed format for an ML table — see doc/lookalike.md.
+
+database_name = "cr_split_creator"
+bucket        = "<bucket holding the training table>"
+kms_key_arns  = ["<kms key arn>"] # or [] for SSE-S3
+
+# NOT your analytics table — see the minimums at the top of this file.
+table_name = "ml_interactions"
+
+# Exactly one USER_ID. TIMESTAMP must be epoch seconds, typed bigint.
+schema = [
+  { column_name = "user_id", column_types = ["USER_ID"] },
+  { column_name = "item_id", column_types = ["ITEM_ID"] },
+  { column_name = "event_ts", column_types = ["TIMESTAMP"] },
+  { column_name = "category", column_types = ["CATEGORICAL_FEATURE"] },
+  { column_name = "amount", column_types = ["NUMERICAL_FEATURE"] },
+]
+
+
+###############################################################################
+# 2. OPTIONAL
+###############################################################################
+
+# --- Collaboration wiring -----------------------------------------------------
+#
+# Used by no resource here. It only fills in the association command printed by
+# `terraform output lookalike_next_steps`, which you run by hand once the model
+# has trained. Leave it unset until the collaboration exists — this root applies
+# perfectly well without it, which is the point.
+#
+#   cd ../collaboration/creator && terraform output -raw membership_id
+#
+# membership_id = "<membership id>"
+
+# --- Bring your own IAM role --------------------------------------------------
+#
+# The role is created for you. Supply your own if a security team pre-creates it;
+# it must live in THIS account, as Clean Rooms ML rejects a cross-account role.
+#
+# create_role = false
+# role_arn    = "arn:aws:iam::<account>:role/<name>"
+
+# Raise if the apply fails with AccessDenied on the role, which means IAM had not
+# propagated before Clean Rooms ML validated it.
+# propagation_seconds = 60

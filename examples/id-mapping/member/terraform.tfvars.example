@@ -1,0 +1,104 @@
+###############################################################################
+# ID MAPPING — this account's ID namespace
+#
+#   cp terraform.tfvars.example terraform.tfvars
+#   terraform init && terraform apply
+#   terraform output -raw mapping_tfvars     # feeds ../mapping
+#
+# Apply this AFTER your collaboration exists, because the association hangs off a
+# membership. Apply it BEFORE ../mapping, which needs a namespace from each side.
+#
+# Both sides can be applied in parallel: nothing here touches the other account.
+#
+# WHY THIS IS A SEPARATE ROOT
+#
+# Only the association is collaboration-scoped. The namespace, schema mapping,
+# matching workflow and service role are account-level and outlive any
+# collaboration — and a matching workflow has to be RUN once, so losing it to a
+# `terraform destroy` of the collaboration is expensive. Keeping them here means a
+# collaboration can be torn down and rebuilt without rebuilding your ID plumbing.
+#
+# SKIP ID MAPPING ENTIRELY if both parties already share a join key — a hashed
+# email in both analytics tables, say. This exists for when they do not.
+###############################################################################
+
+
+###############################################################################
+# 1. REQUIRED
+###############################################################################
+
+profile     = "<your-aws-profile>"
+region      = "us-east-1" # must match the collaboration
+name_prefix = "cr-test"
+
+# --- From your collaboration ---------------------------------------------------
+#
+#   cd ../../collaboration/member && terraform output -raw membership_id
+#
+# (or ../../collaboration/creator, if this is the creating side)
+membership_id = "<your membership id>"
+
+# --- SOURCE or TARGET ----------------------------------------------------------
+#
+# The collaboration needs exactly one of each, so agree this with the other party
+# BEFORE applying — two SOURCEs cannot be mapped.
+#
+#   SOURCE   contributes the IDs to be translated. Points at its Glue table.
+#   TARGET   the IDs they become. Additionally builds a canonicalising matching
+#            workflow, which must be RUN before mapping works, and is therefore
+#            the heavier side to stand up.
+namespace_type = "TARGET"
+
+# --- Your identity graph -------------------------------------------------------
+#
+# One row per person: your internal ID plus an attribute both parties share.
+# Usually its own Glue database, so the identifiers are never queryable as
+# ordinary columns by an analytics query.
+#
+#   Point these at the Glue database, table and bucket holding it. If they do not
+#   exist yet, modules/glue-data-source builds them in the shape Clean Rooms wants.
+
+identity_database_name = "cr_test_member_identity"
+identity_table_name    = "identity_graph"
+identity_bucket        = "<bucket holding your identity graph>"
+identity_kms_key_arns  = ["<kms key arn>"]
+
+
+###############################################################################
+# 2. WHICH COLUMNS MEAN WHAT
+###############################################################################
+
+# Your own internal ID — meaningless to the other party, which is the point.
+unique_id_column = "internal_id"
+
+# The attribute both parties hold. The ONLY value in common, and the thing
+# matching is performed on.
+match_column = "email_sha256"
+match_type   = "EMAIL_ADDRESS"
+
+# Logical name for it. Must be IDENTICAL on both sides — it ties the two
+# namespaces' rules together and ../mapping names it in match_keys.
+match_key = "email"
+
+# The column already holds a digest, so Entity Resolution must not normalise or
+# re-hash it. Setting this false means handing over raw values.
+hashed = true
+
+
+###############################################################################
+# 3. OPTIONAL
+###############################################################################
+
+# Both sides must declare the SAME set. ../mapping picks ONE of them, and a
+# namespace that does not offer it fails to populate with
+# "Invalid ruleDefinitionType <x> in IdMapping RuleBasedConfig". Declaring both
+# makes either choice valid, which is why this does not track namespace_type.
+# rule_definition_types = ["SOURCE", "TARGET"]
+
+# Let collaborators GROUP BY the mapped ID. Widens what they can learn; leave off
+# unless an analysis needs it.
+# allow_use_as_dimension_column = false
+
+# Raise if a TARGET apply fails with a bare AccessDenied from Entity Resolution:
+# it validates the service role before IAM has finished propagating.
+# propagation_seconds = 60

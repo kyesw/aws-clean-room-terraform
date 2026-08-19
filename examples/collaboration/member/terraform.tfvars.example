@@ -1,0 +1,262 @@
+###############################################################################
+# AWS Clean Rooms — INVITED MEMBER (data provider)
+#
+# Copy this file to terraform.tfvars, fill in section 1, and apply:
+#
+#   terraform init
+#   terraform apply
+#
+# The creator must apply FIRST and give you the values in section 1. Creating a
+# membership IS accepting the invitation — there is no separate accept API.
+#
+# Layout:
+#   1. Required            including the values the creator gives you
+#   2. Money and logging
+#   3. Your tables         what you expose, and how it may be analysed
+#   4. Optional features   differential privacy, ID mapping, ML, custom IAM roles
+###############################################################################
+
+
+###############################################################################
+# 1. REQUIRED
+###############################################################################
+
+profile     = "<your-aws-profile>"
+region      = "ap-northeast-2" # must match the collaboration's Region
+name_prefix = "cr-test"
+
+# --- From the creator ---------------------------------------------------------
+#
+#   cd ../creator && terraform output -raw member_tfvars
+#
+# If you were invited out of band, find the collaboration with:
+#   aws cleanrooms list-collaborations --member-status INVITED
+#
+# query_runner_membership_id/arn are optional. Supplying them scopes the table
+# access role's trust policy to that exact membership; omitting them falls back to
+# a pattern over query_runner_account_id, which is slightly broader but is all you
+# can derive unaided.
+collaboration_id            = "<from creator: terraform output member_tfvars>"
+query_runner_account_id     = "<CREATOR_ACCOUNT_ID>"
+query_runner_membership_id  = "<from creator: terraform output member_tfvars>"
+query_runner_membership_arn = "<from creator: terraform output member_tfvars>"
+
+# Accounts allowed to receive results derived from your tables. [] means any
+# member with CAN_RECEIVE_RESULTS.
+result_receiver_account_ids = ["<CREATOR_ACCOUNT_ID>"]
+
+# --- Where your data lives ----------------------------------------------------
+#
+# The Glue database, S3 bucket and KMS key holding your data. WHICH tables you
+# expose is section 3 — each entry there names its own Glue table.
+#
+# This is data you already own. Clean Rooms never creates or moves it; it reads it
+# in place. If the Glue catalog entries do not exist yet, modules/glue-data-source
+# builds a bucket, database and tables in the shape Clean Rooms expects.
+#
+# data_prefixes needs one S3 prefix per Glue table named in section 3 — a Clean
+# Rooms table location must be a prefix, not an object, so two tables cannot share
+# one. Both configured tables below sit over the single `transactions` table, so
+# there is one prefix here. Leave the list empty and the table access role gets no
+# s3:GetObject grant at all, so modules/table-access-role refuses to build it and
+# fails at PLAN with a message naming this variable.
+#
+# false joins the collaboration without contributing anything, which is a useful
+# first step to prove the invitation works.
+contribute_data = true
+
+database_name = "cr_test_member"
+bucket        = "<your s3 bucket>"
+data_prefixes = ["transactions"]
+kms_key_arns  = ["<kms key arn>"]
+
+
+###############################################################################
+# 2. MONEY AND LOGGING
+###############################################################################
+
+# Cost centres you accept. Must MIRROR exactly what the creator assigned you —
+# the API rejects both claiming a cost you were not given and declining one you
+# were. {} is correct when the creator kept everything.
+#
+# Accepting one makes you a payer CANDIDATE, not the payer. If the creator is a
+# candidate for the same centre, each side funds the queries it runs; if you are
+# the only candidate, you fund every query in the collaboration, including the
+# creator's. Nothing is ever split. See doc/cost.md.
+payment = {}
+# payment = { job_compute = true }
+
+logging = {
+  query_log_status = "ENABLED"
+  job_log_status   = "ENABLED" # only works if the collaboration allows it
+}
+
+# Where results land. Off because this account has no CAN_RECEIVE_RESULTS;
+# setting it without that ability is rejected. A member who can ONLY receive
+# results is REQUIRED to set it.
+results = { enabled = false }
+# results = {
+#   enabled = true
+#   format  = "CSV"
+# }
+
+
+###############################################################################
+# 3. YOUR TABLES
+#
+# See the creator file for the full explanation of rule types. The key difference
+# for a data provider: set join_required = "QUERY_RUNNER" so your table can only
+# be analysed alongside the query runner's own users, never swept on its own.
+#
+# NOTE: setting configured_tables REPLACES the default; it does not merge.
+###############################################################################
+
+configured_tables = {
+  # Map key = the name query authors write in SQL.
+  # table_name = the underlying Glue table.
+  transactions = {
+    table_name      = "transactions"
+    allowed_columns = ["user_id", "order_id", "order_date", "amount", "category"]
+    description     = "Purchases, aggregate results only"
+
+    analysis_method = "DIRECT_QUERY"
+    # selected_analysis_methods = ["DIRECT_QUERY", "DIRECT_JOB"]   # with MULTIPLE
+
+    aggregation_rule = {
+      aggregate_columns = [
+        { column_names = ["user_id"], function = "COUNT_DISTINCT" },
+        { column_names = ["amount"], function = "SUM" },
+        { column_names = ["amount"], function = "AVG" },
+      ]
+
+      join_columns = ["user_id"]
+
+      # The data provider's guardrail.
+      join_required = "QUERY_RUNNER"
+
+      dimension_columns = ["order_date", "category"]
+      scalar_functions  = ["LOWER", "UPPER", "TRIM", "SUBSTRING"]
+
+      # order_id is allowlisted above but in no rule role, so it stays
+      # unqueryable — reserved for later without exposing it now.
+      output_constraints = [
+        { column_name = "user_id", minimum = 2 },
+      ]
+    }
+  }
+
+  # --- Differentially private view -------------------------------------------
+  #
+  # Naming the user identifier column turns on DP. The table is then UNQUERYABLE
+  # until privacy_budget below is also enabled.
+  #
+  # With DP doing the protecting, open-ended SQL is reasonable: the budget, not a
+  # template review, bounds disclosure. PARTNER resolves to the query runner.
+  #
+  # transactions_dp = {
+  #   table_name      = "transactions"           # the SAME Glue table
+  #   allowed_columns = ["user_id", "order_date", "amount", "category"]
+  #
+  #   custom_rule = {
+  #     differential_privacy_columns = ["user_id"]
+  #     allowed_analyses             = ["ANY_QUERY"]
+  #     allowed_analysis_providers   = ["PARTNER"]
+  #     disallowed_output_columns    = ["user_id"]
+  #   }
+  # }
+}
+
+
+###############################################################################
+# 4. OPTIONAL FEATURES
+###############################################################################
+
+# --- Differential privacy budget ---------------------------------------------
+#
+# Required by any table with differential_privacy_columns set. One budget covers
+# every DP table you contribute.
+#
+# epsilon 1-20: lower is more private and allows fewer queries.
+# users_noise_per_query 10-100: higher trades accuracy for budget.
+#
+# auto_refresh = "CALENDAR_MONTH" suits continuously arriving data. Use "NONE"
+# for a fixed cohort, otherwise repeated queries across refreshes accumulate
+# information about the same individuals.
+#
+# privacy_budget = {
+#   enabled               = true
+#   auto_refresh          = "NONE"
+#   epsilon               = 10
+#   users_noise_per_query = 30
+# }
+
+# --- ID mapping ----------------------------------------------------------------
+#
+# Not here. ID mapping lives in examples/id-mapping/, because only the namespace
+# ASSOCIATION is collaboration-scoped — the Entity Resolution namespace, schema
+# mapping and matching workflow are account-level and outlive any collaboration.
+# A matching workflow also has to be run once, so losing it to a `terraform
+# destroy` of the collaboration is expensive.
+#
+# Skip it entirely if both parties already share a join key.
+
+# --- Clean Rooms ML: lookalike modelling --------------------------------------
+#
+# Step one of lookalike modelling, and the only step with a CloudFormation
+# resource type. Enable it on whichever side holds the LARGER population — here
+# that is this account, with 181 users in transactions against the creator's 150.
+# AWS trains its own model on it, so there is no container to build.
+#
+# The creator then supplies a small SEED sample and gets back users who resemble
+# your population. Nothing is needed in the creator's tfvars for that; a seed is
+# passed per job.
+#
+# Exactly one column must be USER_ID. After applying, run
+#   terraform output lookalike_next_steps
+# for the audience-model / configured-audience-model / association commands, which
+# have no CloudFormation resource type and so cannot be Terraform.
+#
+# ml_training_dataset = {
+#   enabled    = true
+#   table_name = "transactions"
+#
+#   schema = [
+#     { column_name = "user_id", column_types = ["USER_ID"] },
+#     { column_name = "order_id", column_types = ["ITEM_ID"] },
+#     { column_name = "order_date", column_types = ["TIMESTAMP"] },
+#     { column_name = "category", column_types = ["CATEGORICAL_FEATURE"] },
+#     { column_name = "amount", column_types = ["NUMERICAL_FEATURE"] },
+#   ]
+# }
+
+# --- Analysis templates you author yourself ----------------------------------
+#
+# Usually unnecessary: templates normally come from the query runner, whose ARNs
+# go straight into custom_rule.allowed_analyses. Author them here only if you
+# want to control both the question and the guardrail.
+#
+# analysis_templates = {
+#   revenue_by_category = {
+#     format   = "SQL"
+#     sql_text = "SELECT t.category, COUNT(DISTINCT t.user_id) AS users FROM transactions t INNER JOIN customers c ON t.user_id = c.user_id GROUP BY t.category"
+#   }
+# }
+
+# --- Bring your own IAM roles ------------------------------------------------
+#
+# service_roles = {
+#   table_access_create = false
+#   table_access_arn    = "arn:aws:iam::...:role/..."
+# }
+
+# --- Bootstrap timing --------------------------------------------------------
+#
+# bootstrap = {
+#   create_service_linked_role              = true
+#   service_linked_role_propagation_seconds = 60
+#   table_access_role_propagation_seconds   = 30
+# }
+
+tags = {
+  ManagedBy = "terraform"
+}

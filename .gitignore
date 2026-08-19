@@ -1,0 +1,49 @@
+.terraform/
+*.tfstate
+*.tfstate.*
+crash.log
+crash.*.log
+
+# Not committed because its provider hashes are per-platform: a lock generated on
+# macOS fails `init` on Linux with "no package for the current platform". If you
+# want reproducible provider versions across your team, commit it after
+#   terraform providers lock -platform=darwin_arm64 -platform=linux_amd64
+.terraform.lock.hcl
+
+# Contains account IDs and profile names
+*.tfvars
+*.tfvars.json
+!*.tfvars.example
+
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
+
+.terraformrc
+terraform.rc
+*.tfplan
+
+# PySpark job sources live in examples/collaboration/jobs
+__pycache__/
+*.pyc
+note.txt
+.DS_Store
+
+# Reserved for the data plane: if you build your buckets, Glue catalog and sample
+# data with Terraform too, keep those roots here and they stay out of the repo.
+# Ignored rather than merely absent, because a root holding Terraform state for real
+# S3, Glue and KMS resources must never be committed by a stray `git add -A`.
+#
+# The leading slashes are load-bearing. An unanchored `data/` matches a directory of
+# that name at ANY depth, so it would also swallow anything named `data` under
+# examples/ — silently, which is the worst way to lose a file that should ship.
+/data/
+/sample_data/
+
+# Java build output from examples/client/java
+target/
+
+# Agent/editor context, not distributed
+CLAUDE.md
+.claude/

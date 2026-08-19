@@ -1,0 +1,429 @@
+###############################################################################
+# AWS Clean Rooms — COLLABORATION CREATOR
+#
+# Copy this file to terraform.tfvars, fill in section 1, and apply:
+#
+#   terraform init
+#   terraform apply
+#   terraform output -raw member_tfvars     # hand these values to the member
+#
+# The member account then applies examples/collaboration/member.
+#
+# Layout:
+#   1. Required            you cannot apply without these
+#   2. Roles and money     who may do what, who pays          <- read before first apply
+#   3. Logging and results where output and logs go
+#   4. Your tables         what you expose, and how it may be analysed
+#   5. Analyses            reusable SQL and PySpark
+#   6. Optional features   differential privacy, ID mapping, ML, custom IAM roles
+#
+# THINGS THAT CANNOT BE CHANGED LATER (they replace the collaboration and every
+# membership under it, so decide them now):
+#   * member_account_id, member_display_name
+#   * abilities (all four fields)
+#   * logging.collaboration_job_log_status
+#   * payment
+#   * collaboration.data_encryption_metadata
+###############################################################################
+
+
+###############################################################################
+# 1. REQUIRED
+###############################################################################
+
+# AWS CLI profile and Region. The Region must match your Glue database and the
+# member's — a collaboration only exists in one Region.
+profile = "<your-aws-profile>"
+region  = "ap-northeast-2"
+
+# Prefix for every resource name this project creates.
+name_prefix = "cr-test"
+
+# How you appear to other members.
+creator_display_name = "CreatorCo"
+
+# The account you are inviting. This IS the invitation — until the ID appears
+# here the member cannot join. IMMUTABLE: correcting it later recreates the
+# collaboration.
+member_account_id   = "<MEMBER_ACCOUNT_ID>"
+member_display_name = "MemberCo"
+
+# --- Where your data lives ----------------------------------------------------
+#
+# The Glue database, S3 bucket and KMS key that hold your data. These grant the
+# IAM role Clean Rooms uses to read it.
+#
+# WHICH tables you expose, and how they may be analysed, is section 4 — each
+# entry there names its own Glue table.
+#
+# This is data you already own. Clean Rooms never creates or moves it; it reads it
+# in place. If the Glue catalog entries do not exist yet, modules/glue-data-source
+# builds a bucket, database and tables in the shape Clean Rooms expects.
+#
+# data_prefixes needs one S3 prefix per Glue table named in section 4 — a Clean
+# Rooms table location must be a prefix, not an object, so two tables cannot share
+# one. Uncomment the `campaigns` table there and its prefix has to be added here
+# too. Leave the list empty and modules/table-access-role refuses to build the role
+# at all, failing at PLAN with a message naming this variable — better than a role
+# that applies cleanly and then fails every query with AccessDenied.
+#
+# Set contribute_data = false to create a collaboration without contributing any
+# table of your own (you can still query what others contribute).
+contribute_data = true
+
+database_name = "cr_test_creator"
+bucket        = "<your s3 bucket>"
+data_prefixes = ["customers"]
+kms_key_arns  = ["<kms key arn>"]
+
+
+###############################################################################
+# 2. ROLES AND MONEY
+###############################################################################
+
+# Who may do what. IMMUTABLE — changing any of this recreates the collaboration.
+#
+#   CAN_QUERY            run SQL protected queries
+#   CAN_RUN_JOB          run PySpark protected jobs
+#   CAN_RECEIVE_RESULTS  receive query and job output
+#
+# An empty list is meaningful: that account contributes data and can never query
+# it or see results.
+#
+# CAN_RUN_JOB and the ML abilities are granted here even though section 5 leaves
+# PySpark switched off and no ML resource is created on this side. Permissions
+# without resources do nothing, and every ability below is REPLACEMENT-ONLY:
+# adding one later destroys the collaboration and every membership under it.
+# Granting them now makes enabling those features an ordinary in-place change.
+# Remove them if your security review prefers least privilege over that
+# convenience — but decide before the first apply, not after.
+abilities = {
+  creator    = ["CAN_QUERY", "CAN_RUN_JOB", "CAN_RECEIVE_RESULTS"]
+  creator_ml = ["CAN_RECEIVE_MODEL_OUTPUT", "CAN_RECEIVE_INFERENCE_OUTPUT"]
+  member     = []
+}
+
+# Which parties are ELIGIBLE to pay for compute. This is an allowlist of payer
+# candidates, not an allocation — setting the same centre true on BOTH sides is
+# legal and means either may be billed. Unset everywhere means the member who can
+# query pays.
+#
+# Nothing here splits a cost. Each query is billed wholly to ONE account: by default
+# whoever RUNS it, or another candidate named at submission time with
+# --query-compute-payer-account-id (--job-compute-... for PySpark).
+#
+# So listing both sides means each funds its own analyses by default. Listing only
+# ONE side means that side pays for every query regardless of who ran it — making
+# the member the sole candidate bills it for queries you run, even though it cannot
+# query itself. See doc/cost.md.
+#
+# A member's payer role is creation-time only here, so plan this now.
+payment = {
+  creator = {
+    query_compute   = true
+    job_compute     = true
+    model_training  = true
+    model_inference = true
+  }
+
+  # member = { job_compute = true }
+}
+
+
+###############################################################################
+# 3. LOGGING AND RESULTS
+###############################################################################
+
+# The collaboration_* settings are permission; the membership_* settings are your
+# own opt-in. A membership cannot enable job logging unless the collaboration
+# allows it. collaboration_job_log_status is IMMUTABLE.
+logging = {
+  collaboration_query_log_status = "ENABLED"
+  collaboration_job_log_status   = "ENABLED"
+  membership_query_log_status    = "ENABLED"
+  membership_job_log_status      = "ENABLED"
+  metrics_enabled                = true
+}
+
+# Where query and job output lands.
+#
+# Clean Rooms appends its own path under key_prefix, so a result ends up at
+#   s3://<bucket>/<key_prefix>/collaboration=<id>/<query-id>/...
+#
+# single_file_output = false produces part-00000-... plus a _SUCCESS marker; set
+# it true for one file per query.
+#
+# The job destination has no format or single_file_output on purpose — a PySpark
+# job writes its own output and chooses its own format.
+results = {
+  enabled = true
+
+  create_bucket = true # false + bucket = "..." to use one you already own
+  bucket        = null
+  force_destroy = true # sweeps results on destroy; set false to keep them
+
+  key_prefix         = "query-results"
+  format             = "PARQUET" # or "CSV"
+  single_file_output = false
+
+  job_key_prefix = "job-results" # null for no PySpark destination
+
+  # kms_key_arns = ["<kms key arn>"]   # default is SSE-S3
+}
+
+
+###############################################################################
+# 4. YOUR TABLES
+#
+# One entry per configured table, keyed by the name query authors write in SQL.
+#
+# NOTE: setting configured_tables REPLACES the default; it does not merge. Every
+# table you want must appear here.
+#
+# table_name is the underlying Glue table in database_name, and is required on
+# every entry — there is no root-level default. Several entries may name the SAME
+# Glue table: a configured table carries exactly one analysis rule, so that is how
+# one dataset is exposed under two.
+#
+# Choose one rule per entry:
+#   aggregation_rule  aggregates only, with minimum-row thresholds
+#   list_rule         row-level overlap with the query runner's table
+#   custom_rule       arbitrary SQL/PySpark, but only from approved templates;
+#                     also the only rule supporting differential privacy
+#
+# A column listed in allowed_columns but in NO rule role is unreachable. That is
+# the documented way to reserve a column for later — signup_date below.
+###############################################################################
+
+configured_tables = {
+  # Map key = the name query authors write in SQL.
+  # table_name = the underlying Glue table. They often match; they need not.
+  customers = {
+    table_name      = "customers"
+    allowed_columns = ["user_id", "segment", "country", "signup_date", "loyalty_tier"]
+    description     = "CRM segments"
+
+    # Switch to "MULTIPLE" (plus selected_analysis_methods) to also allow PySpark.
+    # This is an in-place change.
+    analysis_method = "DIRECT_QUERY"
+    # selected_analysis_methods = ["DIRECT_QUERY", "DIRECT_JOB"]
+
+    aggregation_rule = {
+      aggregate_columns = [
+        { column_names = ["user_id"], function = "COUNT_DISTINCT" },
+      ]
+
+      join_columns = ["user_id"]
+
+      # join_required = "QUERY_RUNNER" forces every query to join this table
+      # against a table the query runner owns. Omitted here because YOU are the
+      # query runner, so it would be unsatisfiable on your own table. A pure data
+      # provider should set it.
+
+      dimension_columns = ["segment", "country", "loyalty_tier"]
+
+      # Must be non-empty even if unused: the API requires the key.
+      scalar_functions = ["LOWER", "UPPER", "TRIM", "SUBSTRING"]
+
+      # The privacy guardrail: any output row covering fewer than `minimum`
+      # distinct users is silently dropped. Raise this well above 2 for real data.
+      output_constraints = [
+        { column_name = "user_id", minimum = 2 },
+      ]
+
+      # "ALLOWED" lets output feed a further analysis, e.g. an ML input channel.
+      # additional_analyses = "ALLOWED"
+    }
+  }
+
+  # --- A second view of the SAME table, row-level instead of aggregate --------
+  # customers_overlap = {
+  #   table_name      = "customers"              # the SAME Glue table
+  #   allowed_columns = ["user_id", "segment"]   # deliberately narrower
+  #   description     = "Row level overlap only"
+  #
+  #   list_rule = {
+  #     join_columns           = ["user_id"]
+  #     list_columns           = ["segment"]
+  #     allowed_join_operators = ["AND"]
+  #   }
+  # }
+
+  # --- Reachable only through an approved template ----------------------------
+  #
+  # allowed_analyses takes a template NAME from section 5 and the ARN is
+  # substituted for you. Do NOT also set allowed_analysis_providers: the API
+  # rejects named templates combined with providers. Use
+  # allowed_analyses = ["ANY_QUERY"] with allowed_analysis_providers = ["PARTNER"]
+  # for "any query from that account" instead.
+  #
+  # customers_gated = {
+  #   table_name      = "customers"              # the SAME Glue table again
+  #   allowed_columns = ["user_id", "segment", "loyalty_tier"]
+  #
+  #   custom_rule = {
+  #     allowed_analyses          = ["overlap_by_segment"]
+  #     disallowed_output_columns = ["user_id"]
+  #   }
+  # }
+
+  # --- A DIFFERENT Glue table ------------------------------------------------
+  # The Glue table must already exist, and its S3 prefix must be listed in
+  # data_prefixes in section 1, or queries against it fail with AccessDenied.
+  #
+  # campaigns = {
+  #   table_name      = "campaigns"
+  #   allowed_columns = ["campaign_id", "user_id", "channel", "spend"]
+  #   aggregation_rule = {
+  #     aggregate_columns  = [{ column_names = ["spend"], function = "SUM" }]
+  #     join_columns       = ["user_id"]
+  #     dimension_columns  = ["channel"]
+  #     scalar_functions   = ["LOWER", "TRIM"]
+  #     output_constraints = [{ column_name = "user_id", minimum = 2 }]
+  #   }
+  # }
+}
+
+
+###############################################################################
+# 5. ANALYSES
+#
+# Reusable, reviewable analyses. Under a CUSTOM rule the template IS the
+# mechanism: only what is named may run.
+#
+# A TEMPLATE MAY ONLY REFERENCE CUSTOM-RULE TABLES. This is a hard constraint, not
+# a preference, and it is enforced at submit time rather than at apply time — so a
+# template over an AGGREGATION or LIST table applies cleanly and then fails every
+# run with:
+#
+#   The table(s): [customers, transactions] referenced in the analysis template:
+#   ... have an analysis rule type other than "Custom". Analysis templates can
+#   only reference tables with the "Custom" analysis rule.
+#
+# So AGGREGATION and LIST tables are queried with ad-hoc SQL, which their rule
+# constrains anyway. The template below is a worked example of the SQL and the
+# parameter syntax; against the aggregation tables in section 4 it is submitted as
+# ad-hoc SQL instead. See examples/client/ for how.
+#
+# Template names allow letters, digits, underscores and spaces. Hyphens are
+# rejected by the API.
+#
+# Table names in the SQL are configured table ASSOCIATION names — the map keys in
+# section 4 here and in the member's file.
+###############################################################################
+
+analysis_templates = {
+  overlap_by_segment = {
+    format   = "SQL"
+    sql_text = "SELECT c.segment, COUNT(DISTINCT t.user_id) AS users, SUM(t.amount) AS revenue FROM transactions t INNER JOIN customers c ON t.user_id = c.user_id GROUP BY c.segment"
+
+    # Referenced as :name in the SQL above.
+    # parameters = [
+    #   { name = "category", type = "VARCHAR", default_value = "grocery" },
+    # ]
+  }
+
+  # --- PySpark ---------------------------------------------------------------
+  #
+  # Requires CAN_RUN_JOB (section 2) and analysis_method = "MULTIPLE" on every
+  # table the job reads. The artifact bucket, upload and IAM role are created
+  # automatically as soon as one template uses this format.
+  #
+  # revenue_by_segment_job = {
+  #   format              = "PYSPARK_1_0"
+  #   pyspark_entry_point = "revenue_by_segment.py"
+  #
+  #   # DETAILED helps debug PySpark but can echo underlying data. Dev only.
+  #   error_message_detail = "DETAILED"
+  # }
+}
+
+# Local PySpark sources, uploaded for you. Paths are relative to this directory.
+# analysis_artifacts = {
+#   "revenue_by_segment.py" = "../jobs/revenue_by_segment.py"
+# }
+
+
+###############################################################################
+# 6. OPTIONAL FEATURES
+###############################################################################
+
+# --- Collaboration details ---------------------------------------------------
+#
+# collaboration = {
+#   name        = "Campaign measurement Q3"   # defaults from name_prefix
+#   description = "Overlap and revenue analysis"
+#
+#   # CLEAN_ROOMS_SQL was withdrawn on 2025-07-16; SPARK is the only choice.
+#   analytics_engine = "SPARK"
+#
+#   # Restrict where results may be written. null = unrestricted.
+#   allowed_result_regions = ["ap-northeast-2"]
+#
+#   # Cryptographic Computing (C3R): members encrypt client side before data
+#   # reaches Clean Rooms. IMMUTABLE — cannot be added later.
+#   # data_encryption_metadata = {
+#   #   allow_cleartext                             = false
+#   #   allow_duplicates                            = false
+#   #   allow_joins_on_columns_with_different_names = false
+#   #   preserve_nulls                              = false
+#   # }
+# }
+
+# --- Differential privacy ----------------------------------------------------
+#
+# Belongs on the DATA PROVIDER's side, not here: a member who can receive
+# results is not permitted to use DP on its own tables. See the member file.
+
+# --- ID mapping ----------------------------------------------------------------
+#
+# Not here. ID mapping lives in examples/id-mapping/, because only the namespace
+# ASSOCIATION is collaboration-scoped — the Entity Resolution namespace, schema
+# mapping and matching workflow are account-level and outlive any collaboration.
+# A matching workflow also has to be run once, so losing it to a `terraform
+# destroy` of the collaboration is expensive.
+#
+# Skip it entirely if both parties already share a join key.
+
+# --- Clean Rooms ML -----------------------------------------------------------
+#
+# Not here. Lookalike modelling has its own root, examples/lookalike, because it
+# does not share this collaboration's lifecycle: it trains only on your own data,
+# stays invisible to the partner until you associate it, can serve several
+# collaborations, and is retrained on its own cadence.
+#
+# The one thing that must be decided HERE, up front, is abilities.creator_ml /
+# member_ml in section 2 — those are replacement-only, so granting them later
+# destroys the collaboration and every membership under it.
+
+# --- Bring your own IAM roles ------------------------------------------------
+#
+# All service roles are created for you. Supply your own if a security team
+# pre-creates them; they must already carry the right trust and permissions.
+#
+# service_roles = {
+#   results_create      = false
+#   results_arn         = "arn:aws:iam::...:role/..."
+#   table_access_create = false
+#   table_access_arn    = "arn:aws:iam::...:role/..."
+# }
+
+# --- Bootstrap timing --------------------------------------------------------
+#
+# Clean Rooms needs its service-linked role, and refuses to use IAM roles for a
+# while after they are created. Raise these if an apply fails with "Service
+# Linked Role does not exist" or "AccessDenied ... cannot assume role ... to
+# access table(s)" — both are propagation, not misconfiguration.
+#
+# Set create_service_linked_role = false if the account already has
+# AWSServiceRoleForAWSCleanRooms, or the apply fails with EntityAlreadyExists.
+#
+# bootstrap = {
+#   create_service_linked_role              = true
+#   service_linked_role_propagation_seconds = 60
+#   table_access_role_propagation_seconds   = 30
+# }
+
+tags = {
+  ManagedBy = "terraform"
+}

@@ -1,0 +1,104 @@
+###############################################################################
+# AWS Clean Rooms — ID MAPPING
+#
+# The THIRD and last apply. Run it only after both collaboration roots have been
+# applied, because everything here needs an ID namespace from the other account.
+#
+#   cd ../creator && terraform apply     # SOURCE namespace + association
+#   cd ../member  && terraform apply     # TARGET namespace + association
+#   cd ../mapping                        # you are here
+#
+# Applied with the credentials of the member who can query: the mapping table
+# belongs to that member's membership. The other party's namespace is referenced
+# by ARN only — you never need their credentials.
+#
+# Copy to terraform.tfvars, paste the two blocks below, and apply:
+#
+#   terraform init
+#   terraform apply
+#   terraform output -raw populate_command    # creating the workflow does not run it
+#
+# Skip this root entirely if you are not using ID mapping. It is only needed when
+# the two parties have no shared key and must join through a hashed attribute.
+###############################################################################
+
+
+###############################################################################
+# 1. REQUIRED
+###############################################################################
+
+profile     = "<your-aws-profile>"
+region      = "ap-northeast-2" # must match the collaboration and both namespaces
+name_prefix = "cr-test"        # match the collaboration's
+
+# --- From the creator (the query runner, in these examples) --------------------
+#
+#   cd ../creator && terraform output -raw id_mapping_tfvars
+#
+# That prints membership_id, source_namespace_arn, output_bucket and kms_key_arns
+# in exactly this shape.
+membership_id        = "<from creator: terraform output -raw membership_id>"
+source_namespace_arn = "<from creator: terraform output -raw id_namespace_arn>"
+
+# --- From the member ----------------------------------------------------------
+#
+#   cd ../member && terraform output -raw id_namespace_arn
+#
+# This is the value that cannot be derived and has to be handed over, which is the
+# entire reason this root is separate. It is not a secret.
+target_namespace_arn = "<from member: terraform output -raw id_namespace_arn>"
+
+# Where the mapping job writes resolved ID pairs. The bucket holding this
+# account's identity graph is the natural home — the output is derived from it and
+# carries the same sensitivity.
+output_bucket    = "<bucket holding your identity graph>"
+output_s3_prefix = "id-mapping-output"
+
+# KMS key protecting the namespaces and the output. [] for SSE-S3.
+kms_key_arns = ["<kms key arn>"]
+
+
+###############################################################################
+# 2. MATCHING BEHAVIOUR
+#
+# These must agree with what BOTH namespaces declared in their
+# mapped_input_fields and id_mapping_workflow_properties. The collaboration roots
+# declare rule_definition_types = ["SOURCE", "TARGET"] precisely so either choice
+# below is valid.
+#
+# A mismatch fails with "Invalid ruleDefinitionType <x>" or "Invalid
+# recordMatchingModel <x> in IdMapping RuleBasedConfig".
+###############################################################################
+
+# The attribute both parties share. Matches id_mapping.match_key on both sides.
+match_keys = ["email"]
+
+# rule_definition_type      = "TARGET"                    # or SOURCE
+# attribute_matching_model  = "MANY_TO_MANY"
+# record_matching_model     = "MANY_SOURCE_TO_ONE_TARGET"
+
+# mapping_table_name = "cr-test-id-mapping"   # defaults from name_prefix
+
+
+###############################################################################
+# 3. OPTIONAL
+###############################################################################
+
+# --- Bring your own workflow -------------------------------------------------
+#
+# Point the mapping table at a workflow you already own instead of building one.
+# source_namespace_arn, target_namespace_arn and output_bucket become unnecessary.
+#
+# create_workflow = false
+# workflow_arn    = "arn:aws:entityresolution:...:idmappingworkflow/..."
+
+# --- Propagation timing ------------------------------------------------------
+#
+# Raise if the apply fails with AccessDenied on the Entity Resolution role — that
+# is IAM propagation, not misconfiguration.
+#
+# propagation_seconds = 30
+
+tags = {
+  ManagedBy = "terraform"
+}
